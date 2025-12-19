@@ -1,0 +1,8 @@
+{
+  "name": "HTU History AR Tour",
+  "description": "An interactive map-guided history tour of Ho Technical University, with AI-powered narration and 3D interior deep-dives.",
+  "requestFramePermissions": [
+    "camera",
+    "geolocation"
+  ]
+}
