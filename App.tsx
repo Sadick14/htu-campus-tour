@@ -1,29 +1,44 @@
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, lazy, Suspense } from 'react';
 import { TOUR_FLOW, HTU_LANDMARKS, MUSIC_GENRES, ARTISTS_BY_GENRE } from './constants';
 import CampusMap from './components/CampusMap';
 import ARScanner from './components/ARScanner';
+import MarkerScanner from './components/MarkerScanner';
 import InteriorView from './components/InteriorView';
 import MusicPlayer from './components/MusicPlayer';
 import HistoryOverlay from './components/HistoryOverlay';
 import VeoAnimator from './components/VeoAnimator';
 import { Landmark, MusicOption } from './types';
 import { generateAudioHistory } from './services/geminiService';
+import { getSpatialAudio } from './services/spatialAudioService';
+import { getGPSManager } from './services/gpsService';
+import { useDeviceOrientation, orientationToVector } from './hooks/useDeviceOrientation';
+
+// Lazy load Three.js components for better performance
+const WebXRScanner = lazy(() => import('./components/WebXRScanner').then(m => ({ default: m.WebXRScanner })));
+const Model3DViewer = lazy(() => import('./components/Model3DViewer').then(m => ({ default: m.Model3DViewer })));
+const ARCompass = lazy(() => import('./components/ARCompass').then(m => ({ default: m.ARCompass })));
 
 type AppPhase = 
   | 'welcome' 
   | 'music-genre' 
   | 'artist-selection' 
   | 'calm-intro' 
-  | 'navigation' 
+  | 'navigation'
+  | 'gps-navigation'
   | 'arrival' 
-  | 'ar-overview' 
+  | 'ar-overview'
+  | 'ar-webxr'
+  | 'ar-3d-model'
+  | 'qr-scanner'
   | 'interior-prompt' 
   | 'interior-vr' 
   | 'completion'
   | 'animate-building';
 
 const App: React.FC = () => {
+  console.log('🎯 App component rendering');
+  
   const [phase, setPhase] = useState<AppPhase>('welcome');
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [selectedMusic, setSelectedMusic] = useState<MusicOption | null>(null);
@@ -35,8 +50,38 @@ const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [hasApiKey, setHasApiKey] = useState(false);
 
+  // New AR features
+  const { orientation, permission, requestPermission } = useDeviceOrientation();
+  const spatialAudio = useMemo(() => getSpatialAudio(), []);
+  const gpsManager = useMemo(() => getGPSManager(), []);
+  const [gpsNavData, setGpsNavData] = useState<any>(null);
+  const [useGPSMode, setUseGPSMode] = useState(false);
+  const [useWebXR, setUseWebXR] = useState(false);
+  const [navigationMode, setNavigationMode] = useState<'gps' | 'simulated'>('simulated');
+  const [arMode, setArMode] = useState<'webxr' | 'camera'>('camera');
+
   const currentStep = TOUR_FLOW[currentStepIndex];
   const targetLandmark = HTU_LANDMARKS[currentStep.landmarkId];
+
+  // Check WebXR support
+  useEffect(() => {
+    if ('xr' in navigator) {
+      (navigator as any).xr?.isSessionSupported('immersive-ar').then((supported: boolean) => {
+        setUseWebXR(supported);
+      });
+    }
+  }, []);
+
+  // Update spatial audio listener based on device orientation
+  useEffect(() => {
+    if (permission.state === 'granted' && orientation.alpha !== null) {
+      const { forward, up } = orientationToVector(orientation);
+      spatialAudio.updateListenerOrientation(
+        forward.x, forward.y, forward.z,
+        up.x, up.y, up.z
+      );
+    }
+  }, [orientation, permission.state, spatialAudio]);
 
   useEffect(() => {
     const checkKey = async () => {
@@ -75,12 +120,29 @@ const App: React.FC = () => {
     }
   };
 
-  const narrate = useCallback(async (text: string) => {
+  const narrate = useCallback(async (text: string, useSpatial = false, landmarkId?: string) => {
     setIsNarrating(true);
-    const audio = await generateAudioHistory(text);
-    if (audio) await playPCM(audio);
+    
+    if (useSpatial && landmarkId) {
+      // Use spatial audio for landmark-specific narration
+      const landmark = HTU_LANDMARKS[landmarkId];
+      if (landmark) {
+        const position = {
+          x: (landmark.mapPos.x - 200) / 50,
+          y: 0,
+          z: (landmark.mapPos.y - 400) / 50
+        };
+        
+        await spatialAudio.playNarration(`narration-${landmarkId}`, text, position);
+      }
+    } else {
+      // Regular narration (no spatial positioning)
+      const audio = await generateAudioHistory(text);
+      if (audio) await playPCM(audio);
+    }
+    
     setIsNarrating(false);
-  }, []);
+  }, [spatialAudio]);
 
   useEffect(() => {
     if (phase === 'welcome') narrate("Welcome to HTU Go. Search a landmark or start a tour.");
@@ -88,8 +150,39 @@ const App: React.FC = () => {
     else if (phase === 'arrival') narrate(`Arrived at ${targetLandmark?.name}.`);
   }, [phase, narrate, targetLandmark?.name]);
 
+  // GPS Navigation Mode
   useEffect(() => {
-    if (phase !== 'navigation') return;
+    if (phase === 'gps-navigation' && useGPSMode) {
+      gpsManager.startTracking().then(() => {
+        console.log('GPS tracking started');
+        gpsManager.navigateTo(
+          targetLandmark.id,
+          targetLandmark.location,
+          (navData) => {
+            setGpsNavData(navData);
+            setDistance(navData.distance);
+            
+            if (navData.arrivedAtDestination) {
+              setPhase('arrival');
+            }
+          }
+        );
+      }).catch((error) => {
+        console.error('GPS error:', error);
+        alert('GPS unavailable. Switching to simulated navigation.');
+        setUseGPSMode(false);
+        setPhase('navigation');
+      });
+
+      return () => {
+        gpsManager.stopNavigation(targetLandmark.id);
+      };
+    }
+  }, [phase, useGPSMode, targetLandmark, gpsManager]);
+
+  // Simulated navigation progress (for simulated mode only)
+  useEffect(() => {
+    if (phase !== 'navigation' || navigationMode !== 'simulated') return;
     const timer = setInterval(() => {
       setDistance(prev => {
         const next = Math.max(0, prev - 1.2); 
@@ -106,12 +199,12 @@ const App: React.FC = () => {
       });
     }, 200);
     return () => clearInterval(timer);
-  }, [phase, targetLandmark.id]);
+  }, [phase, navigationMode, targetLandmark.id]);
 
   useEffect(() => {
     if (approachingLandmarkId) {
       const landmark = HTU_LANDMARKS[approachingLandmarkId];
-      narrate(`Spotted: ${landmark.name} is nearby.`);
+      narrate(`Spotted: ${landmark.name} is nearby.`, true, approachingLandmarkId);
     }
   }, [approachingLandmarkId, narrate]);
 
@@ -228,12 +321,21 @@ const App: React.FC = () => {
 
           <div className="absolute bottom-10 left-0 right-0 px-8 flex flex-col gap-3 pointer-events-auto">
             {!searchQuery && (
-              <button 
-                onClick={() => setPhase('music-genre')} 
-                className="w-full bg-black text-white font-black px-12 py-6 rounded-full shadow-2xl active:scale-95 transition-transform text-sm tracking-widest uppercase"
-              >
-                Launch Campus Tour
-              </button>
+              <>
+                <button 
+                  onClick={() => setPhase('qr-scanner')} 
+                  className="w-full bg-gradient-to-r from-green-500 to-emerald-600 text-white font-black px-12 py-6 rounded-full shadow-2xl active:scale-95 transition-transform text-sm tracking-widest uppercase flex items-center justify-center gap-3"
+                >
+                  <span className="text-xl">📱</span>
+                  Scan QR Code
+                </button>
+                <button 
+                  onClick={() => setPhase('music-genre')} 
+                  className="w-full bg-black text-white font-black px-12 py-6 rounded-full shadow-2xl active:scale-95 transition-transform text-sm tracking-widest uppercase"
+                >
+                  Launch Campus Tour
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -279,12 +381,55 @@ const App: React.FC = () => {
           </div>
           <h2 className="text-4xl font-black mb-6 tracking-tighter">Breathe In.</h2>
           <p className="text-white/40 max-w-xs mb-16 font-medium leading-relaxed">Put on your headphones. The tour starts now.</p>
-          <button onClick={() => setPhase('navigation')} className="w-full max-w-xs bg-white text-black px-16 py-6 rounded-full font-black tracking-widest text-sm uppercase">I AM READY</button>
+          
+          {/* Navigation Mode Selection */}
+          <div className="w-full max-w-sm space-y-3">
+            <button
+              onClick={() => {
+                setUseGPSMode(true);
+                setTimeout(() => setPhase('gps-navigation'), 2000);
+              }}
+              className="w-full bg-green-500 text-white py-5 rounded-2xl font-black tracking-widest uppercase text-xs shadow-xl active:scale-95 transition-all flex items-center justify-center gap-3"
+            >
+              <span className="text-xl">🧭</span>
+              GPS Navigation
+            </button>
+            <button
+              onClick={() => {
+                setUseGPSMode(false);
+                setTimeout(() => setPhase('navigation'), 2000);
+              }}
+              className="w-full bg-white text-black py-5 rounded-2xl font-black tracking-widest uppercase text-xs shadow-xl active:scale-95 transition-all"
+            >
+              Simulated Tour
+            </button>
+          </div>
         </div>
       )}
 
-      {/* PHASE: NAVIGATION (Active HUD) */}
-      {(phase === 'navigation' || phase === 'arrival') && (
+      {/* PHASE: GPS NAVIGATION (AR Compass) */}
+      {phase === 'gps-navigation' && navigationMode === 'gps' && (
+        <div className="absolute inset-0 z-10">
+          <Suspense fallback={
+            <div className="absolute inset-0 bg-black flex items-center justify-center">
+              <div className="text-white text-center">
+                <div className="w-16 h-16 border-4 border-white border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+                <p className="text-sm font-bold">Loading AR Compass...</p>
+              </div>
+            </div>
+          }>
+            <ARCompass
+              currentPosition={{ lat: 32.5, lon: 35.8 }}
+              targetPosition={{ lat: targetLandmark.coords[1], lon: targetLandmark.coords[0] }}
+              targetName={targetLandmark.name}
+              onArrival={() => setPhase('arrival')}
+            />
+          </Suspense>
+        </div>
+      )}
+
+      {/* PHASE: NAVIGATION (Active HUD - Simulated Mode) */}
+      {(phase === 'navigation' || phase === 'arrival') && navigationMode === 'simulated' && (
         <div className="absolute inset-0 z-10 pointer-events-none">
           <header className="m-6 p-6 bg-black/90 backdrop-blur-xl text-white rounded-[2rem] shadow-2xl border border-white/10 animate-slide-down pointer-events-auto">
             <div className="flex justify-between items-center mb-4">
@@ -317,9 +462,13 @@ const App: React.FC = () => {
                        </div>
                        <div className="w-12 h-12 bg-gray-100 rounded-2xl flex items-center justify-center text-xl">🏛️</div>
                     </div>
-                    <div className="flex gap-2">
-                       <button onClick={() => setSelectedLandmark(targetLandmark)} className="flex-1 bg-black text-white py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">View Heritage</button>
-                       <button onClick={() => setPhase('ar-overview')} className="px-6 bg-gray-100 text-black py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">AR Scan</button>
+                    <div className="flex flex-col gap-2">
+                       <button onClick={() => setSelectedLandmark(targetLandmark)} className="bg-black text-white py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">View Heritage</button>
+                       <div className="flex gap-2">
+                          <button onClick={() => { setArMode('webxr'); setPhase('ar-webxr'); }} className="flex-1 bg-purple-600 text-white py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">AR (WebXR)</button>
+                          <button onClick={() => setPhase('ar-overview')} className="flex-1 bg-gray-100 text-black py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">AR (Camera)</button>
+                       </div>
+                       <button onClick={() => setPhase('ar-3d-model')} className="bg-blue-600 text-white py-5 rounded-2xl font-black uppercase text-[10px] tracking-widest active:scale-95 transition-transform">3D Model</button>
                     </div>
                 </div>
              )}
@@ -346,12 +495,59 @@ const App: React.FC = () => {
 
       {phase === 'animate-building' && <VeoAnimator onClose={() => setPhase('welcome')} />}
 
+      {phase === 'qr-scanner' && (
+        <MarkerScanner 
+          onMarkerDetected={(landmarkId, landmark) => {
+            setSelectedLandmark(landmark);
+            setPhase('welcome');
+            narrate(`Welcome to ${landmark.name}. Explore its history and secrets.`);
+          }}
+          onClose={() => setPhase('welcome')}
+        />
+      )}
+
       {phase === 'ar-overview' && (
         <ARScanner 
           onScanResult={() => setPhase('interior-prompt')} 
           onClose={() => setPhase('navigation')}
           targetLandmark={targetLandmark}
         />
+      )}
+
+      {phase === 'ar-webxr' && (
+        <Suspense fallback={
+          <div className="fixed inset-0 z-[120] bg-black flex items-center justify-center">
+            <div className="text-white text-center">
+              <div className="w-16 h-16 border-4 border-white border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+              <p className="text-sm font-bold">Loading WebXR AR...</p>
+            </div>
+          </div>
+        }>
+          <WebXRScanner
+            targetBuilding={targetLandmark.name}
+            onComplete={() => setPhase('interior-prompt')}
+            onClose={() => setPhase('arrival')}
+          />
+        </Suspense>
+      )}
+
+      {phase === 'ar-3d-model' && (
+        <div className="fixed inset-0 z-[120] bg-white">
+          <header className="absolute top-0 left-0 right-0 z-10 p-6 flex justify-between items-center">
+            <h2 className="text-2xl font-black tracking-tighter">{targetLandmark.name}</h2>
+            <button onClick={() => setPhase('arrival')} className="w-12 h-12 bg-black text-white rounded-2xl flex items-center justify-center font-bold text-xl active:scale-90 transition-transform">✕</button>
+          </header>
+          <Suspense fallback={
+            <div className="absolute inset-0 flex items-center justify-center">
+              <div className="text-center">
+                <div className="w-16 h-16 border-4 border-black border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+                <p className="text-sm font-bold text-gray-600">Loading 3D Model...</p>
+              </div>
+            </div>
+          }>
+            <Model3DViewer buildingName={targetLandmark.name} />
+          </Suspense>
+        </div>
       )}
 
       {phase === 'interior-prompt' && (
